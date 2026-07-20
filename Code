@@ -1,311 +1,758 @@
-import sqlite3 importwebbrowser import threading import http.server importsocketserver import os
-importjson
-fromdatetimeimportdatetime
-fromurllib.parseimporturlparse,parse_qs import html
-definit_db():
-conn=sqlite3.connect('bloodbank.db') c = conn.cursor()
-c.execute('''CREATETABLEIFNOTEXISTSdonors
-(idINTEGERPRIMARYKEYAUTOINCREMENT,
-nameTEXTNOTNULL,blood_groupTEXTNOTNULL,
-unitsINTEGERDEFAULT1,phoneTEXT,created_atTEXT)''')
+import sqlite3
+import webbrowser
+import threading
+import http.server
+import socketserver
+import os
+import json
+import logging
+from datetime import datetime
+from urllib.parse import urlparse, parse_qs
+from contextlib import contextmanager
 
-c.execute('''CREATETABLEIFNOTEXISTSblood_stock
-(id INTEGER PRIMARY KEY AUTOINCREMENT, blood_groupTEXTUNIQUENOTNULL,unitsINTEGERDEFAULT0)''')
-conn.commit() conn.close()
-defadd_donor(name,blood_group,units,phone=""): conn = sqlite3.connect('bloodbank.db')
-c=conn.cursor()
-c.execute("INSERTINTOdonors(name,blood_group,units,phone,created_at)VALUES (?, ?, ?, ?, ?)",
-(name,blood_group,units,phone,datetime.now().strftime("%Y-%m-%d%H:%M")))
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('bloodbank.log'),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
 
-c.execute("SELECTunitsFROMblood_stockWHEREblood_group=?",(blood_group,)) result = c.fetchone()
-ifresult:
-c.execute("UPDATEblood_stockSETunits=units+?WHEREblood_group=?",(units, blood_group))
-else:
-c.execute("INSERTINTOblood_stock(blood_group,units)VALUES(?,?)",(blood_group,units))
+# Constants
+VALID_BLOOD_GROUPS = {'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'}
+DB_PATH = 'bloodbank.db'
+PORT = 8000
+MAX_UNITS = 10
+MIN_UNITS = 1
 
-conn.commit() conn.close()
-return True defget_stock():
+# ============================================================================
+# Database Management
+# ============================================================================
 
-conn=sqlite3.connect('bloodbank.db') c = conn.cursor()
-c.execute("SELECTblood_group,unitsFROMblood_stock")
-stock=[{"blood_group":row[0],"units":row[1]}forrowinc.fetchall()] conn.close()
-returnstock
+@contextmanager
+def get_db():
+    """Context manager for database connections with automatic cleanup."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+    finally:
+        conn.close()
 
+def init_db():
+    """Initialize database schema if it doesn't exist."""
+    try:
+        with get_db() as conn:
+            c = conn.cursor()
+            
+            # Create donors table
+            c.execute('''CREATE TABLE IF NOT EXISTS donors
+                        (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                         name TEXT NOT NULL,
+                         blood_group TEXT NOT NULL,
+                         units INTEGER DEFAULT 1,
+                         phone TEXT,
+                         created_at TEXT NOT NULL)''')
+            
+            # Create blood_stock table
+            c.execute('''CREATE TABLE IF NOT EXISTS blood_stock
+                        (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                         blood_group TEXT UNIQUE NOT NULL,
+                         units INTEGER DEFAULT 0)''')
+            
+            conn.commit()
+            logger.info("Database initialized successfully")
+    except sqlite3.Error as e:
+        logger.error(f"Database initialization error: {e}")
+        raise
 
-defsearch_donors(query):
-conn=sqlite3.connect('bloodbank.db') c = conn.cursor()
-.execute("SELECTid,name,blood_group,units,phone,created_atFROMdonorsWHEREname LIKE ? OR blood_groupLIKE ? ORDER BY created_at DESC",
-(f'%{query}%',f'%{query}%'))
-donors=[{"id":row[0],"name":row[1],"blood_group":row[2],"units":row[3], "phone": row[4] or "N/A", "created_at": row[5]} for row in c.fetchall()]
-conn.close() returndonors
+# ============================================================================
+# Input Validation
+# ============================================================================
 
-def request_blood(blood_group, units): conn=sqlite3.connect('bloodbank.db') c = conn.cursor()
-c.execute("SELECTunitsFROMblood_stockWHEREblood_group=?",(blood_group,)) result = c.fetchone()
-ifresultandresult[0] >=units:
-c.execute("UPDATEblood_stockSETunits=units-?WHEREblood_group=?",(units, blood_group))
-conn.commit() conn.close()
+def validate_blood_group(blood_group):
+    """Validate blood group format."""
+    if not blood_group:
+        return False
+    return blood_group.upper() in VALID_BLOOD_GROUPS
 
-returnTrue conn.close()
-returnFalse
+def validate_units(units):
+    """Validate units value."""
+    try:
+        units = int(units)
+        return MIN_UNITS <= units <= MAX_UNITS
+    except (ValueError, TypeError):
+        return False
 
-classBloodBankHandler(http.server.SimpleHTTPRequestHandler): def do_GET(self):
-parsed_path=urlparse(self.path)
+def validate_donor_data(name, blood_group, units, phone=""):
+    """Validate all donor input data."""
+    errors = []
+    
+    if not name or len(name.strip()) == 0:
+        errors.append("Name is required and cannot be empty")
+    
+    if not validate_blood_group(blood_group):
+        errors.append(f"Invalid blood group. Must be one of: {', '.join(sorted(VALID_BLOOD_GROUPS))}")
+    
+    if not validate_units(units):
+        errors.append(f"Units must be between {MIN_UNITS} and {MAX_UNITS}")
+    
+    if phone and len(phone) > 0:
+        # Basic phone validation: only digits, spaces, +, -, ()
+        if not all(c.isdigit() or c in ' +-()' for c in phone):
+            errors.append("Invalid phone number format")
+    
+    return errors
 
+# ============================================================================
+# Database Operations
+# ============================================================================
 
-if parsed_path.path == '/': self.send_html() elifparsed_path.path=='/api/stock': self.send_json(get_stock())
-elifparsed_path.path.startswith('/api/search'):
-query=parse_qs(parsed_path.query).get('q',[''])[0] self.send_json(search_donors(query))
-else: self.send_404()
+def add_donor(name, blood_group, units, phone=""):
+    """Add a new donor and update blood stock."""
+    try:
+        # Validate input
+        errors = validate_donor_data(name, blood_group, units, phone)
+        if errors:
+            logger.warning(f"Validation errors for donor: {errors}")
+            return False, ", ".join(errors)
+        
+        blood_group = blood_group.upper()
+        
+        with get_db() as conn:
+            c = conn.cursor()
+            
+            # Insert donor record
+            c.execute("""INSERT INTO donors (name, blood_group, units, phone, created_at)
+                        VALUES (?, ?, ?, ?, ?)""",
+                     (name, blood_group, units, phone, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+            
+            # Update or insert blood stock
+            c.execute("SELECT units FROM blood_stock WHERE blood_group=?", (blood_group,))
+            result = c.fetchone()
+            
+            if result:
+                c.execute("UPDATE blood_stock SET units=units+? WHERE blood_group=?",
+                         (units, blood_group))
+            else:
+                c.execute("INSERT INTO blood_stock(blood_group, units) VALUES(?, ?)",
+                         (blood_group, units))
+            
+            conn.commit()
+            logger.info(f"Donor added: {name} ({blood_group}), {units} units")
+            return True, "Donor added successfully"
+    
+    except sqlite3.IntegrityError as e:
+        logger.error(f"Integrity error adding donor: {e}")
+        return False, "Database integrity error"
+    except sqlite3.Error as e:
+        logger.error(f"Database error adding donor: {e}")
+        return False, "Database error occurred"
+    except Exception as e:
+        logger.error(f"Unexpected error adding donor: {e}")
+        return False, "An unexpected error occurred"
 
-defdo_POST(self):
-ifself.path=='/api/add_donor': self.handle_add_donor() elifself.path=='/api/request_blood': self.handle_request_blood()
-else: self.send_404()
+def get_stock():
+    """Get current blood stock for all groups."""
+    try:
+        with get_db() as conn:
+            c = conn.cursor()
+            c.execute("SELECT blood_group, units FROM blood_stock ORDER BY blood_group")
+            stock = [{"blood_group": row[0], "units": row[1]} for row in c.fetchall()]
+            return stock
+    except sqlite3.Error as e:
+        logger.error(f"Error retrieving stock: {e}")
+        return []
 
-defsend_html(self):
+def search_donors(query):
+    """Search donors by name or blood group."""
+    try:
+        if not query or len(query.strip()) == 0:
+            return []
+        
+        query = query.strip()
+        with get_db() as conn:
+            c = conn.cursor()
+            c.execute("""SELECT id, name, blood_group, units, phone, created_at
+                        FROM donors
+                        WHERE name LIKE ? OR blood_group LIKE ?
+                        ORDER BY created_at DESC
+                        LIMIT 100""",
+                     (f'%{query}%', f'%{query}%'))
+            
+            donors = [{
+                "id": row[0],
+                "name": row[1],
+                "blood_group": row[2],
+                "units": row[3],
+                "phone": row[4] or "N/A",
+                "created_at": row[5]
+            } for row in c.fetchall()]
+            
+            return donors
+    except sqlite3.Error as e:
+        logger.error(f"Error searching donors: {e}")
+        return []
 
-html_content="""
-<!DOCTYPEhtml>
-<htmllang="en">
+def request_blood(blood_group, units):
+    """Request blood units with transaction support to prevent race conditions."""
+    try:
+        # Validate input
+        if not validate_blood_group(blood_group):
+            return False, f"Invalid blood group: {blood_group}"
+        
+        if not validate_units(units):
+            return False, f"Invalid units: must be between {MIN_UNITS} and {MAX_UNITS}"
+        
+        blood_group = blood_group.upper()
+        
+        with get_db() as conn:
+            c = conn.cursor()
+            
+            # Begin transaction with exclusive lock
+            c.execute("BEGIN IMMEDIATE")
+            
+            try:
+                # Check available stock
+                c.execute("SELECT units FROM blood_stock WHERE blood_group=?", (blood_group,))
+                result = c.fetchone()
+                
+                if not result or result[0] < units:
+                    conn.rollback()
+                    available = result[0] if result else 0
+                    logger.warning(f"Insufficient stock for {blood_group}: requested {units}, available {available}")
+                    return False, f"Insufficient stock. Available: {available} units"
+                
+                # Update stock
+                c.execute("UPDATE blood_stock SET units=units-? WHERE blood_group=?",
+                         (units, blood_group))
+                
+                conn.commit()
+                logger.info(f"Blood requested: {blood_group}, {units} units")
+                return True, f"Successfully requested {units} units of {blood_group}"
+            
+            except Exception as e:
+                conn.rollback()
+                raise e
+    
+    except sqlite3.Error as e:
+        logger.error(f"Database error requesting blood: {e}")
+        return False, "Database error occurred"
+    except Exception as e:
+        logger.error(f"Unexpected error requesting blood: {e}")
+        return False, "An unexpected error occurred"
+
+# ============================================================================
+# HTTP Request Handler
+# ============================================================================
+
+class BloodBankHandler(http.server.SimpleHTTPRequestHandler):
+    """HTTP request handler for Blood Bank Management System."""
+    
+    def send_error_response(self, code, error_message):
+        """Send error response with consistent format."""
+        self.send_response(code)
+        self.send_header('Content-type', 'application/json')
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.end_headers()
+        response = json.dumps({'success': False, 'error': error_message})
+        self.wfile.write(response.encode('utf-8'))
+        logger.warning(f"Error response sent: {code} - {error_message}")
+    
+    def send_json_response(self, data, code=200):
+        """Send JSON response."""
+        self.send_response(code)
+        self.send_header('Content-type', 'application/json')
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.end_headers()
+        self.wfile.write(json.dumps(data).encode('utf-8'))
+    
+    def do_GET(self):
+        """Handle GET requests."""
+        try:
+            parsed_path = urlparse(self.path)
+            
+            if parsed_path.path == '/':
+                self.send_html()
+            elif parsed_path.path == '/api/stock':
+                stock = get_stock()
+                self.send_json_response({'success': True, 'data': stock})
+            elif parsed_path.path.startswith('/api/search'):
+                query = parse_qs(parsed_path.query).get('q', [''])[0]
+                donors = search_donors(query)
+                self.send_json_response({'success': True, 'data': donors})
+            else:
+                self.send_error_response(404, "Not found")
+        except Exception as e:
+            logger.error(f"Error in GET handler: {e}")
+            self.send_error_response(500, "Internal server error")
+    
+    def do_POST(self):
+        """Handle POST requests."""
+        try:
+            if self.path == '/api/add_donor':
+                self.handle_add_donor()
+            elif self.path == '/api/request_blood':
+                self.handle_request_blood()
+            else:
+                self.send_error_response(404, "Not found")
+        except Exception as e:
+            logger.error(f"Error in POST handler: {e}")
+            self.send_error_response(500, "Internal server error")
+    
+    def handle_add_donor(self):
+        """Handle add donor request."""
+        try:
+            # Validate Content-Length
+            content_length = self.headers.get('Content-Length')
+            if not content_length:
+                self.send_error_response(400, "Missing Content-Length header")
+                return
+            
+            try:
+                content_length = int(content_length)
+            except ValueError:
+                self.send_error_response(400, "Invalid Content-Length")
+                return
+            
+            if content_length == 0:
+                self.send_error_response(400, "Empty request body")
+                return
+            
+            if content_length > 1024 * 10:  # 10KB limit
+                self.send_error_response(413, "Request body too large")
+                return
+            
+            # Read and parse JSON
+            try:
+                post_data = self.rfile.read(content_length)
+                data = json.loads(post_data.decode('utf-8'))
+            except json.JSONDecodeError:
+                self.send_error_response(400, "Invalid JSON format")
+                return
+            
+            # Extract and validate fields
+            try:
+                name = data.get('name', '').strip()
+                blood_group = data.get('blood_group', '').strip()
+                units = data.get('units', 1)
+                phone = data.get('phone', '').strip()
+            except (AttributeError, TypeError):
+                self.send_error_response(400, "Invalid request format")
+                return
+            
+            # Add donor
+            success, message = add_donor(name, blood_group, units, phone)
+            
+            if success:
+                self.send_json_response({'success': True, 'message': message})
+            else:
+                self.send_error_response(400, message)
+        
+        except Exception as e:
+            logger.error(f"Error in handle_add_donor: {e}")
+            self.send_error_response(500, "Internal server error")
+    
+    def handle_request_blood(self):
+        """Handle blood request."""
+        try:
+            # Validate Content-Length
+            content_length = self.headers.get('Content-Length')
+            if not content_length:
+                self.send_error_response(400, "Missing Content-Length header")
+                return
+            
+            try:
+                content_length = int(content_length)
+            except ValueError:
+                self.send_error_response(400, "Invalid Content-Length")
+                return
+            
+            if content_length == 0:
+                self.send_error_response(400, "Empty request body")
+                return
+            
+            # Read and parse JSON
+            try:
+                post_data = self.rfile.read(content_length)
+                data = json.loads(post_data.decode('utf-8'))
+            except json.JSONDecodeError:
+                self.send_error_response(400, "Invalid JSON format")
+                return
+            
+            # Extract and validate fields
+            try:
+                blood_group = data.get('blood_group', '').strip()
+                units = data.get('units', 1)
+            except (AttributeError, TypeError):
+                self.send_error_response(400, "Invalid request format")
+                return
+            
+            # Request blood
+            success, message = request_blood(blood_group, units)
+            
+            if success:
+                self.send_json_response({'success': True, 'message': message})
+            else:
+                self.send_error_response(400, message)
+        
+        except Exception as e:
+            logger.error(f"Error in handle_request_blood: {e}")
+            self.send_error_response(500, "Internal server error")
+    
+    def send_html(self):
+        """Send HTML interface."""
+        html_content = """<!DOCTYPE html>
+<html lang="en">
 <head>
-<metacharset="UTF-8">
-<metaname="viewport"content="width=device-width,initial-scale=1.0">
-<title>BloodBankManagementSystem</title>
-<style>
-*{margin:0;padding:0;box-sizing:border-box;} body { font-family: 'Segoe UI', Arial, sans-serif;
-background:linear-gradient(135deg,#ff6b6b,#4ecdc4); min-height: 100vh; padding: 20px; }
-.container{max-width:1100px;margin:auto; background: rgba(255,255,255,0.95); padding: 30px; border-radius: 25px;
-box-shadow:0 25px50pxrgba(0,0,0,0.15);}
-h1 { color: #c62828; text-align: center; margin-bottom: 30px; font-size:2.8em;text-shadow:2px2px4pxrgba(0,0,0,0.1);}
-h2{color:#333;border-bottom: 4pxsolid #d32f2f;
-padding-bottom:15px;margin:35px020px0;font-size:1.8em;} section { background: white; margin: 25px 0; padding: 30px;
-border-radius:20px;box-shadow:0 10px30pxrgba(0,0,0,0.1);}
-.form-row{display:flex;gap:15px;flex-wrap:wrap;align-items:end;}
-.form-group { flex: 1; min-width: 200px; margin-bottom: 15px; } input{width:100%;padding:15px;border:3pxsolid#ecf0f1;
-border-radius:12px;font-size:16px;transition:all0.3s; background: #fafbfc; }
-input:focus{outline:none;border-color:#d32f2f;
-
-box-shadow:0020pxrgba(211,47,47,0.2);}
-button{background:linear-gradient(45deg,#d32f2f,#b71c1c); color: white; border: none; padding: 15px 30px;
-border-radius:12px;font-size:16px;font-weight:bold; cursor: pointer; transition: all 0.3s; margin: 5px; }
-button:hover:not(:disabled){transform:translateY(-3px);
-box-shadow:012px30pxrgba(211,47,47,0.4);} button:disabled{ opacity: 0.6; cursor: not-allowed; }
-.stock-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap: 20px; margin-top: 20px; }
-.stock-card{background:linear-gradient(135deg,#e8f5e8,#c8e6c9); padding: 25px; border-radius: 15px; text-align: center; box-shadow: 0 10px 25px rgba(0,0,0,0.1); }
-.stock-group{font-size:1.8em;color:#2e7d32;margin-bottom:10px;}
-.stock-units{font-size:3em;color:#d32f2f;font-weight:bold;}
-.search-bar{display:flex;gap:15px;margin-bottom:20px;flex-wrap:wrap;} #searchResults { max-height: 350px; overflow-y: auto; }
-.donor-card{background:linear-gradient(135deg,#e3f2fd,#bbdefb); padding: 20px; margin: 12px 0; border-radius: 12px; border-left: 6px solid #2196f3; }
-.status{padding:20px;border-radius: 12px;margin:20px0;
-font-weight:bold;text-align:center;font-size:1.1em;}
-.success{background:#c8e6c9;color: #2e7d32;border: 2pxsolid #2e7d32;}
-.error{background:#ffcdd2;color:#c62828;border:2pxsolid#c62828;} @media (max-width: 768px) {
-.container{padding:20px;margin:10px;}
-.form-row{flex-direction:column;align-items:stretch;}
-}
-
-</style>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Blood Bank Management System</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'Segoe UI', Arial, sans-serif;
+            background: linear-gradient(135deg, #ff6b6b, #4ecdc4);
+            min-height: 100vh;
+            padding: 20px;
+        }
+        .container {
+            max-width: 1100px;
+            margin: auto;
+            background: rgba(255, 255, 255, 0.95);
+            padding: 30px;
+            border-radius: 25px;
+            box-shadow: 0 25px 50px rgba(0, 0, 0, 0.15);
+        }
+        h1 {
+            color: #c62828;
+            text-align: center;
+            margin-bottom: 30px;
+            font-size: 2.8em;
+            text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.1);
+        }
+        h2 {
+            color: #333;
+            border-bottom: 4px solid #d32f2f;
+            padding-bottom: 15px;
+            margin: 35px 0 20px 0;
+            font-size: 1.8em;
+        }
+        section {
+            background: white;
+            margin: 25px 0;
+            padding: 30px;
+            border-radius: 20px;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.1);
+        }
+        .form-row { display: flex; gap: 15px; flex-wrap: wrap; align-items: end; }
+        .form-group { flex: 1; min-width: 200px; margin-bottom: 15px; }
+        input {
+            width: 100%;
+            padding: 15px;
+            border: 3px solid #ecf0f1;
+            border-radius: 12px;
+            font-size: 16px;
+            transition: all 0.3s;
+            background: #fafbfc;
+        }
+        input:focus {
+            outline: none;
+            border-color: #d32f2f;
+            box-shadow: 0 0 20px rgba(211, 47, 47, 0.2);
+        }
+        button {
+            background: linear-gradient(45deg, #d32f2f, #b71c1c);
+            color: white;
+            border: none;
+            padding: 15px 30px;
+            border-radius: 12px;
+            font-size: 16px;
+            font-weight: bold;
+            cursor: pointer;
+            transition: all 0.3s;
+            margin: 5px;
+        }
+        button:hover:not(:disabled) {
+            transform: translateY(-3px);
+            box-shadow: 0 12px 30px rgba(211, 47, 47, 0.4);
+        }
+        button:disabled { opacity: 0.6; cursor: not-allowed; }
+        .stock-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            gap: 20px;
+            margin-top: 20px;
+        }
+        .stock-card {
+            background: linear-gradient(135deg, #e8f5e8, #c8e6c9);
+            padding: 25px;
+            border-radius: 15px;
+            text-align: center;
+            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.1);
+        }
+        .stock-group { font-size: 1.8em; color: #2e7d32; margin-bottom: 10px; }
+        .stock-units { font-size: 3em; color: #d32f2f; font-weight: bold; }
+        .search-bar { display: flex; gap: 15px; margin-bottom: 20px; flex-wrap: wrap; }
+        #searchResults { max-height: 350px; overflow-y: auto; }
+        .donor-card {
+            background: linear-gradient(135deg, #e3f2fd, #bbdefb);
+            padding: 20px;
+            margin: 12px 0;
+            border-radius: 12px;
+            border-left: 6px solid #2196f3;
+        }
+        .status {
+            padding: 20px;
+            border-radius: 12px;
+            margin: 20px 0;
+            font-weight: bold;
+            text-align: center;
+            font-size: 1.1em;
+        }
+        .status.success { background: #c8e6c9; color: #2e7d32; border: 2px solid #2e7d32; }
+        .status.error { background: #ffcdd2; color: #c62828; border: 2px solid #c62828; }
+        @media (max-width: 768px) {
+            .container { padding: 20px; margin: 10px; }
+            .form-row { flex-direction: column; align-items: stretch; }
+        }
+    </style>
 </head>
 <body>
-<divclass="container">
-<h1>BloodBankManagementSystem</h1>
-<section>
-<h2>AddNewDonor</h2>
-<formid="donorForm">
-<divclass="form-row">
-<divclass="form-group">
-<inputtype="text"id="name"placeholder="FullName*"required>
-</div>
-<divclass="form-group">
-<inputtype="text"id="blood_group"placeholder="BloodGroup(A+,B-,O+etc.)*"required>
-</div>
-</div>
-<divclass="form-row">
-<divclass="form-group">
-<inputtype="number"id="units"placeholder="Units(1-5)"value="1"min="1"max="5"required>
-</div>
-<divclass="form-group">
-<inputtype="tel"id="phone"placeholder="Phone Number">
-</div>
-</div>
-<buttontype="submit">➕AddDonor</button>
-</form>
-<divid="donorStatus"></div>
-</section>
+    <div class="container">
+        <h1>Blood Bank Management System</h1>
+        
+        <section>
+            <h2>Add New Donor</h2>
+            <form id="donorForm">
+                <div class="form-row">
+                    <div class="form-group">
+                        <input type="text" id="name" placeholder="Full Name*" required>
+                    </div>
+                    <div class="form-group">
+                        <input type="text" id="blood_group" placeholder="Blood Group (A+, B-, O+, etc.)*" required>
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <input type="number" id="units" placeholder="Units (1-10)" value="1" min="1" max="10" required>
+                    </div>
+                    <div class="form-group">
+                        <input type="tel" id="phone" placeholder="Phone Number">
+                    </div>
+                </div>
+                <button type="submit">➕ Add Donor</button>
+            </form>
+            <div id="donorStatus"></div>
+        </section>
 
-<section>
-<h2>CurrentBloodStock</h2>
-<divid="stockList"class="stock-grid"></div>
-</section>
-<section>
-<h2>SearchDonors</h2>
-<divclass="search-bar">
-<inputtype="text"id="searchInput"placeholder="Searchbynameorbloodgroup...">
-<buttononclick="searchDonors()">Search</button>
-<buttononclick="clearSearch()">	Clear</button>
-</div>
-<divid="searchResults"></div>
-</section>
-<section>
-<h2>RequestBlood</h2>
-<formid="requestForm">
-<divclass="form-row">
-<divclass="form-group">
-<inputtype="text"id="req_group"placeholder="RequiredBloodGroup*"required>
-</div>
-<divclass="form-group">
-<inputtype="number"id="req_units"placeholder="UnitsNeeded"value="1"min="1"max="10" required>
-</div>
-</div>
-<buttontype="submit">RequestBlood</button>
-</form>
+        <section>
+            <h2>Current Blood Stock</h2>
+            <div id="stockList" class="stock-grid"></div>
+        </section>
 
-<divid="requestStatus"></div>
-</section>
-</div>
-<script>
-letstockCache=[];
+        <section>
+            <h2>Search Donors</h2>
+            <div class="search-bar">
+                <input type="text" id="searchInput" placeholder="Search by name or blood group...">
+                <button onclick="searchDonors()">Search</button>
+                <button onclick="clearSearch()">Clear</button>
+            </div>
+            <div id="searchResults"></div>
+        </section>
 
+        <section>
+            <h2>Request Blood</h2>
+            <form id="requestForm">
+                <div class="form-row">
+                    <div class="form-group">
+                        <input type="text" id="req_group" placeholder="Required Blood Group*" required>
+                    </div>
+                    <div class="form-group">
+                        <input type="number" id="req_units" placeholder="Units Needed" value="1" min="1" max="10" required>
+                    </div>
+                </div>
+                <button type="submit">Request Blood</button>
+            </form>
+            <div id="requestStatus"></div>
+        </section>
+    </div>
 
-async function api(url, options = {}) { constcontroller=newAbortController();
-consttimeout=setTimeout(()=>controller.abort(),5000); try {
-constres=awaitfetch(url,{signal:controller.signal,...options}); clearTimeout(timeout);
-returnawaitres.json();
-}catch{
-thrownewError('Networkerror');
-}
-}
+    <script>
+        let stockCache = [];
 
+        async function api(url, options = {}) {
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 10000); // 10 second timeout
+            try {
+                const res = await fetch(url, { signal: controller.signal, ...options });
+                clearTimeout(timeout);
+                const data = await res.json();
+                if (!res.ok) {
+                    throw new Error(data.error || 'API error');
+                }
+                return data;
+            } catch (error) {
+                clearTimeout(timeout);
+                throw error;
+            }
+        }
 
-asyncfunctionloadStock(){ try {
-stockCache=awaitapi('/api/stock'); displayStock();
-}catch{ stockCache=[];
-}
-}
+        async function loadStock() {
+            try {
+                const result = await api('/api/stock');
+                stockCache = result.data || [];
+                displayStock();
+            } catch (error) {
+                console.error('Error loading stock:', error);
+                stockCache = [];
+                displayStock();
+            }
+        }
 
+        function displayStock() {
+            const stockList = document.getElementById('stockList');
+            if (stockCache.length === 0) {
+                stockList.innerHTML = '<div style="grid-column: 1/-1; text-align: center; color: #999; padding: 40px;">No stock data</div>';
+            } else {
+                stockList.innerHTML = stockCache.map(s => `
+                    <div class="stock-card">
+                        <div class="stock-group">${s.blood_group}</div>
+                        <div class="stock-units">${s.units}</div>
+                        <div style="color: #666; font-size: 1.1em;">units available</div>
+                    </div>
+                `).join('');
+            }
+        }
 
-functiondisplayStock(){
+        document.getElementById('donorForm').onsubmit = async (e) => {
+            e.preventDefault();
+            const btn = e.target.querySelector('button');
+            const status = document.getElementById('donorStatus');
+            const data = {
+                name: document.getElementById('name').value,
+                blood_group: document.getElementById('blood_group').value,
+                units: +document.getElementById('units').value,
+                phone: document.getElementById('phone').value
+            };
 
-document.getElementById('stockList').innerHTML= stockCache.map(s => `
-<divclass="stock-card">
-<divclass="stock-group">${s.blood_group}</div>
-<divclass="stock-units">${s.units}</div>
-<divstyle="color:#666;font-size:1.1em;">unitsavailable</div>
-</div>
-`).join('')||'<divstyle="grid-column:1/-1;text-align:center;color:#999;padding:40px;">No stock data</div>';
-}
+            btn.disabled = true;
+            btn.textContent = '⏳ Adding...';
+            status.textContent = 'Adding donor...';
+            status.className = 'status';
 
+            try {
+                await api('/api/add_donor', { method: 'POST', body: JSON.stringify(data) });
+                status.innerHTML = '✅ Donor added! Reloading...';
+                status.className = 'status success';
+                e.target.reset();
+                setTimeout(loadStock, 1000);
+            } catch (error) {
+                status.innerHTML = '❌ Error: ' + (error.message || 'Error adding donor');
+                status.className = 'status error';
+            }
+            btn.disabled = false;
+            btn.textContent = '➕ Add Donor';
+            setTimeout(() => status.textContent = '', 4000);
+        };
 
-document.getElementById('donorForm').onsubmit=asynce=>{ e.preventDefault();
-constbtn=e.target.querySelector('button');
-conststatus=document.getElementById('donorStatus'); const data = {
-name: document.getElementById('name').value, blood_group:document.getElementById('blood_group').value,
-units:+document.getElementById('units').value, phone: document.getElementById('phone').value
-};
+        document.getElementById('requestForm').onsubmit = async (e) => {
+            e.preventDefault();
+            const status = document.getElementById('requestStatus');
+            const data = {
+                blood_group: document.getElementById('req_group').value,
+                units: +document.getElementById('req_units').value
+            };
 
+            status.textContent = 'Processing request...';
+            status.className = 'status';
 
-btn.disabled = true; btn.textContent = '⏳ Adding...'; status.textContent='Addingdonor...';status.className='status';
+            try {
+                await api('/api/request_blood', { method: 'POST', body: JSON.stringify(data) });
+                status.innerHTML = `✅ ${data.units} units requested!`;
+                status.className = 'status success';
+                e.target.reset();
+                setTimeout(loadStock, 800);
+            } catch (error) {
+                status.innerHTML = '❌ Error: ' + (error.message || 'Request failed');
+                status.className = 'status error';
+            }
+            setTimeout(() => status.textContent = '', 4000);
+        };
 
-try{
-await api('/api/add_donor', {method: 'POST', body: JSON.stringify(data)}); status.innerHTML='✅Donoradded!Reloading...';status.className='statussuccess';
+        async function searchDonors() {
+            const q = document.getElementById('searchInput').value.trim();
+            if (!q) return;
+            try {
+                const result = await api(`/api/search?q=${encodeURIComponent(q)}`);
+                const donors = result.data || [];
+                const resultsDiv = document.getElementById('searchResults');
+                if (donors.length === 0) {
+                    resultsDiv.innerHTML = '<div class="donor-card">No donors found</div>';
+                } else {
+                    resultsDiv.innerHTML = donors.map(d => `
+                        <div class="donor-card">
+                            <strong>${d.name}</strong> | <span style="color: #d32f2f; font-size: 1.2em;">${d.blood_group}</span><br>
+                            ${d.units} units | ${d.phone} | ${d.created_at}
+                        </div>
+                    `).join('');
+                }
+            } catch (error) {
+                document.getElementById('searchResults').innerHTML = '<div class="donor-card">Error: ' + error.message + '</div>';
+            }
+        }
 
-e.target.reset(); setTimeout(loadStock,1000);
-}catch{
-status.innerHTML='❌Erroraddingdonor';status.className='statuserror';
-}
-btn.disabled=false;btn.textContent='➕AddDonor'; setTimeout(() =>status.textContent = '', 4000);
-};
+        function clearSearch() {
+            document.getElementById('searchInput').value = '';
+            document.getElementById('searchResults').innerHTML = '';
+        }
 
+        document.getElementById('searchInput').onkeypress = (e) => {
+            if (e.key === 'Enter') searchDonors();
+        };
 
-document.getElementById('requestForm').onsubmit=asynce=>{ e.preventDefault();
-conststatus=document.getElementById('requestStatus'); const data = {
-blood_group: document.getElementById('req_group').value, units:+document.getElementById('req_units').value
-};
-
-
-try{
-constresult=awaitapi('/api/request_blood',{method:'POST',body: JSON.stringify(data)});
-if(result.success){
-status.innerHTML=`✅${data.units}unitsrequested!`;status.className='statussuccess'; e.target.reset();
-setTimeout(loadStock,800);
-}else{
-status.innerHTML='❌Insufficient stock!';status.className='statuserror';
-}
-}catch{
-
-status.innerHTML='❌Requestfailed';status.className='statuserror';
-}
-setTimeout(()=>status.textContent='',4000);
-};
-
-
-asyncfunctionsearchDonors(){
-constq=document.getElementById('searchInput').value.trim(); if (!q) return;
-try{
-constdonors=awaitapi(`/api/search?q=${encodeURIComponent(q)}`); document.getElementById('searchResults').innerHTML =
-donors.map(d=>`<divclass="donor-card">
-<strong>${d.name}</strong>|<spanstyle="color:#d32f2f;font- size:1.2em;">${d.blood_group}</span><br>
-${d.units}units|${d.phone}|${d.created_at}
-</div>`).join('')||'<divclass="donor-card">Nodonorsfound</div>';
-}catch{
-document.getElementById('searchResults').innerHTML='<divclass="donor-card">Search failed</div>';
-}
-}
-
-
-function clearSearch() { document.getElementById('searchInput').value = ''; document.getElementById('searchResults').innerHTML='';
-}
-
-
-document.getElementById('searchInput').onkeypress=e=>e.key==='Enter'&&searchDonors();
-
-window.onload=loadStock;
-</script>
+        window.onload = loadStock;
+    </script>
 </body>
-</html>
-"""
-self.send_response(200)
-self.send_header('Content-type','text/html;charset=utf-8') self.end_headers() self.wfile.write(html_content.encode('utf-8'))
+</html>"""
+        
+        self.send_response(200)
+        self.send_header('Content-type', 'text/html; charset=utf-8')
+        self.end_headers()
+        self.wfile.write(html_content.encode('utf-8'))
+    
+    def log_message(self, format, *args):
+        """Log HTTP requests."""
+        logger.info(f"{self.address_string()} - {format % args}")
 
-defsend_json(self,data): self.send_response(200)
-self.send_header('Content-type','application/json;charset=utf-8') self.send_header('Access-Control-Allow-Origin', '*') self.end_headers()
-self.wfile.write(json.dumps(data).encode('utf-8'))
+# ============================================================================
+# Main Execution
+# ============================================================================
 
-
-defhandle_add_donor(self):
-content_length=int(self.headers['Content-Length']) post_data = self.rfile.read(content_length)
-data=json.loads(post_data)
-success=add_donor(data['name'],data['blood_group'],data['units'],data.get('phone','')) self.send_response(200 if success else 400)
-self.send_header('Content-type','application/json') self.end_headers()
-self.wfile.write(json.dumps({'success':success}).encode())
-
-
-defhandle_request_blood(self):
-
-content_length=int(self.headers['Content-Length']) post_data = self.rfile.read(content_length)
-data=json.loads(post_data)
-success=request_blood(data['blood_group'],data['units']) self.send_response(200 if success else 400) self.send_header('Content-type', 'application/json') self.end_headers()
-self.wfile.write(json.dumps({'success':success}).encode())
-
-
-def send_404(self): self.send_response(404) self.end_headers()
-
-deflog_message(self,format,*args): pass# Silent logging
-
-#Mainexecution
-ifname	=="main":
-print("InitializingBloodBankDatabase...") init_db()
-print("✅Databaseready!")
-
-
-PORT=8000
-withsocketserver.TCPServer(("",PORT),BloodBankHandler)ashttpd: print(f"	Blood Bank app running at http://localhost:{PORT}")
-print("OpeninbrowserorpressCtrl+Cto stop")
-
-#Auto-openbrowser
-url=f"http://localhost:{PORT}"
-threading.Timer(1.25,lambda:webbrowser.open(url)).start()
-
-
-try: httpd.serve_forever()
-exceptKeyboardInterrupt:
-print("\nBloodBankstopped.Datasavedinbloodbank.db") httpd.server_close()
+if __name__ == "__main__":
+    try:
+        logger.info("Initializing Blood Bank Database...")
+        init_db()
+        logger.info("✅ Database ready!")
+        
+        # Create and start server
+        with socketserver.TCPServer(("", PORT), BloodBankHandler) as httpd:
+            logger.info(f"🩸 Blood Bank app running at http://localhost:{PORT}")
+            logger.info("Press Ctrl+C to stop")
+            
+            # Auto-open browser
+            url = f"http://localhost:{PORT}"
+            threading.Timer(1.25, lambda: webbrowser.open(url)).start()
+            
+            try:
+                httpd.serve_forever()
+            except KeyboardInterrupt:
+                logger.info("\n🛑 Blood Bank stopped. Data saved in bloodbank.db")
+                httpd.server_close()
+    
+    except Exception as e:
+        logger.critical(f"Failed to start server: {e}")
+        exit(1)
